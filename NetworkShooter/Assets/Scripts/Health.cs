@@ -5,7 +5,7 @@ using System.Collections;
 public class Health : MonoBehaviour
 {
     public float maxHealth = 100f;
-    public float deathDuration = 1f;     // duración del clip de muerte
+    public float deathDuration = 1f;     // duraciï¿½n del clip de muerte
 
     public float CurrentHealth { get; private set; }
     public bool IsDead { get; private set; }
@@ -35,12 +35,19 @@ public class Health : MonoBehaviour
             StartCoroutine(Die());
     }
 
+    public void SetNetworkHealth(float value)
+    {
+        CurrentHealth = Mathf.Clamp(value, 0f, maxHealth);
+        OnHealthChanged?.Invoke(CurrentHealth, maxHealth);
+        if (CurrentHealth <= 0f && !IsDead) StartCoroutine(Die());
+    }
+
     IEnumerator Die()
     {
         IsDead = true;
         OnDied?.Invoke();
 
-        // Desactiva control y física
+        // Desactiva control y fï¿½sica
         if (TryGetComponent(out PlayerControl control))
             control.enabled = false;
 
