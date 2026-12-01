@@ -37,6 +37,7 @@ public static class NetworkSetup
         manager.NetworkConfig.ConnectionApproval = true;
 
         var gameObject = GameObject.Find("NetworkGame") ?? new GameObject("NetworkGame");
+        if (gameObject.GetComponent<NetworkObject>() == null) gameObject.AddComponent<NetworkObject>();
         var game = gameObject.GetComponent<NetworkGame>() ?? gameObject.AddComponent<NetworkGame>();
         game.manager = manager;
         game.playerPrefab = player;
@@ -62,6 +63,7 @@ public static class NetworkSetup
         var root = PrefabUtility.LoadPrefabContents(path);
         try
         {
+            GameObjectUtility.RemoveMonoBehavioursWithMissingScript(root);
             if (root.GetComponent<NetworkObject>() == null) root.AddComponent<NetworkObject>();
             if (root.GetComponent<NetworkTransform>() == null) root.AddComponent<NetworkTransform>();
             if (root.GetComponent<T>() == null) root.AddComponent<T>();

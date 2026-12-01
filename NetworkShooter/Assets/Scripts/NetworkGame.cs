@@ -1,11 +1,17 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using Unity.Collections;
 using Unity.Netcode;
 using Unity.Netcode.Transports.UTP;
 using UnityEngine;
-using UnityEngine.InputSystem;
 
-public sealed class NetworkGame : MonoBehaviour
+public enum MatchPhase : byte { Lobby, Countdown, Playing, Finished }
+
+public sealed class NetworkGame : NetworkBehaviour
 {
     public const int MaxPlayers = 6;
     public NetworkManager manager;
@@ -16,21 +22,46 @@ public sealed class NetworkGame : MonoBehaviour
     public Transform[] pickupSpawns;
     public float pickupInterval = 15f;
 
-    string address = "127.0.0.1";
+    readonly Dictionary<ulong, int> slots = new();
+    readonly Dictionary<ulong, string> names = new();
+    readonly NetworkVariable<MatchPhase> phase = new(MatchPhase.Lobby);
+    readonly NetworkVariable<double> countdownEnd = new(0);
+    readonly NetworkVariable<FixedString64Bytes> winnerName = new(new FixedString64Bytes(""));
+    GUIStyle centeredStyle;
+    GUIStyle countdownStyle;
+    string hostAddress = "";
+    string nicknameText = "";
     string portText = "7777";
-    string status = "Sin conexión";
+    string status = "Crea una sala o únete a la IP VPN del anfitrión.";
+    ushort activePort;
     Coroutine spawnRoutine;
+
+    public bool IsPlaying => IsSpawned && phase.Value == MatchPhase.Playing;
+    public MatchPhase Phase => phase.Value;
 
     void Awake()
     {
+        centeredStyle = new GUIStyle { alignment = TextAnchor.MiddleCenter, fontSize = 22 };
+        centeredStyle.normal.textColor = Color.white;
+        countdownStyle = new GUIStyle { alignment = TextAnchor.MiddleCenter, fontSize = 72, fontStyle = FontStyle.Bold };
+        countdownStyle.normal.textColor = Color.white;
         manager.NetworkConfig.ConnectionApproval = true;
         manager.ConnectionApprovalCallback += Approve;
         manager.OnClientConnectedCallback += OnConnected;
         manager.OnClientDisconnectCallback += OnDisconnected;
     }
 
-    void OnDestroy()
+    public override void OnNetworkSpawn()
     {
+        if (!IsServer) return;
+        phase.Value = MatchPhase.Lobby;
+        countdownEnd.Value = 0;
+        winnerName.Value = new FixedString64Bytes("");
+    }
+
+    public override void OnDestroy()
+    {
+        base.OnDestroy();
         if (manager == null) return;
         manager.ConnectionApprovalCallback -= Approve;
         manager.OnClientConnectedCallback -= OnConnected;
@@ -39,59 +70,250 @@ public sealed class NetworkGame : MonoBehaviour
 
     void Approve(NetworkManager.ConnectionApprovalRequest request, NetworkManager.ConnectionApprovalResponse response)
     {
-        response.Approved = manager.ConnectedClients.Count < MaxPlayers;
+        if (phase.Value != MatchPhase.Lobby)
+        {
+            response.Approved = false;
+            response.CreatePlayerObject = false;
+            response.Reason = "La partida ya comenzó. Espera la siguiente sala.";
+            response.Pending = false;
+            return;
+        }
+        int slot = FirstAvailableSlot();
+        response.Approved = slot >= 0;
         response.CreatePlayerObject = response.Approved;
-        response.Reason = response.Approved ? string.Empty : "La sala está llena";
+        response.Reason = response.Approved ? string.Empty : "Sala llena: máximo seis jugadores.";
+        response.Pending = false;
+        if (!response.Approved) return;
+
+        slots[request.ClientNetworkId] = slot;
+        string requested = request.Payload == null ? "" : Encoding.UTF8.GetString(request.Payload);
+        requested = requested.Replace("\n", "").Replace("\r", "").Trim();
+        if (requested.Length > 16) requested = requested.Substring(0, 16);
+        names[request.ClientNetworkId] = string.IsNullOrWhiteSpace(requested) ? $"Jugador {slot + 1}" : requested;
+        response.Position = GetSpawnPosition(slot);
+    }
+
+    int FirstAvailableSlot()
+    {
+        for (int slot = 0; slot < MaxPlayers; slot++)
+            if (!slots.ContainsValue(slot)) return slot;
+        return -1;
+    }
+
+    Vector3 GetSpawnPosition(int slot)
+    {
+        if (playerSpawns == null || playerSpawns.Length == 0) return Vector3.zero;
+        int index = slot % playerSpawns.Length;
+        var anchor = playerSpawns[index];
+        if (anchor == null) return Vector3.zero;
+        return anchor.position + Vector3.right * (slot / playerSpawns.Length) * 1.5f;
+    }
+
+    public Vector3 SpawnPositionFor(ulong clientId) =>
+        GetSpawnPosition(slots.TryGetValue(clientId, out int slot) ? slot : 0);
+
+    public void ApplyPlayerIdentity(ulong clientId, NetworkPlayer player)
+    {
+        if (!manager.IsServer || player == null) return;
+        player.Initialize(names.TryGetValue(clientId, out string name) ? name : "Jugador");
     }
 
     void OnConnected(ulong id)
     {
-        status = $"Jugadores: {manager.ConnectedClients.Count}/{MaxPlayers}";
-        if (!manager.IsServer || !manager.ConnectedClients.TryGetValue(id, out var client) || client.PlayerObject == null) return;
-        if (playerSpawns.Length > 0)
-            client.PlayerObject.transform.position = playerSpawns[(int)(id % (ulong)playerSpawns.Length)].position + Vector3.right * (int)(id / (ulong)playerSpawns.Length) * 1.5f;
+        if (manager.IsServer)
+        {
+            status = $"Sala abierta, puerto {activePort}. Jugadores: {manager.ConnectedClients.Count}/{MaxPlayers}.";
+            if (manager.ConnectedClients.TryGetValue(id, out var client) && client.PlayerObject != null)
+                ApplyPlayerIdentity(id, client.PlayerObject.GetComponent<NetworkPlayer>());
+        }
+        else
+        {
+            status = "Conectado al anfitrión.";
+        }
     }
 
-    void OnDisconnected(ulong id) => status = manager.IsListening
-        ? $"Jugadores: {manager.ConnectedClients.Count}/{MaxPlayers}"
-        : "Desconectado";
+    void OnDisconnected(ulong id)
+    {
+        if (manager.IsServer)
+        {
+            slots.Remove(id);
+            names.Remove(id);
+            status = $"Sala abierta, puerto {activePort}. Jugadores: {manager.ConnectedClients.Count}/{MaxPlayers}.";
+        }
+        else
+        {
+            status = string.IsNullOrWhiteSpace(manager.DisconnectReason)
+                ? "Conexión perdida. Revisa IP VPN, puerto y firewall UDP."
+                : manager.DisconnectReason;
+        }
+    }
+
+    public bool StartMatch()
+    {
+        if (!IsSpawned || !manager.IsHost || phase.Value != MatchPhase.Lobby) return false;
+        var players = FindObjectsByType<NetworkPlayer>();
+        if (players.Length < 2) return false;
+        foreach (var player in players) player.PrepareForMatch();
+        winnerName.Value = new FixedString64Bytes("");
+        countdownEnd.Value = manager.ServerTime.Time + 3.0;
+        phase.Value = MatchPhase.Countdown;
+        return true;
+    }
+
+    public void ReturnToLobby()
+    {
+        if (!IsSpawned || !manager.IsHost || phase.Value != MatchPhase.Finished) return;
+        phase.Value = MatchPhase.Lobby;
+        winnerName.Value = new FixedString64Bytes("");
+        foreach (var player in FindObjectsByType<NetworkPlayer>())
+            player.PrepareForMatch();
+    }
+
+    void Update()
+    {
+        if (!IsSpawned || !IsServer) return;
+        if (phase.Value == MatchPhase.Countdown && manager.ServerTime.Time >= countdownEnd.Value)
+        {
+            foreach (var player in FindObjectsByType<NetworkPlayer>())
+                player.BeginMatch();
+            phase.Value = MatchPhase.Playing;
+        }
+        else if (phase.Value == MatchPhase.Playing)
+        {
+            int alive = 0;
+            NetworkPlayer survivor = null;
+            foreach (var player in FindObjectsByType<NetworkPlayer>())
+                if (player.IsSpawned && player.HasLives)
+                {
+                    alive++;
+                    survivor = player;
+                }
+            if (alive <= 1)
+            {
+                winnerName.Value = new FixedString64Bytes(alive == 1 ? survivor.DisplayName : "Empate");
+                phase.Value = MatchPhase.Finished;
+                foreach (var player in FindObjectsByType<NetworkPlayer>())
+                    player.PauseMatch();
+            }
+        }
+    }
+
+    public bool CreateRoom(ushort port, string nickname)
+    {
+        if (manager.IsListening) return false;
+        activePort = port;
+        manager.NetworkConfig.ConnectionData = Encoding.UTF8.GetBytes(nickname ?? "");
+        manager.GetComponent<UnityTransport>().SetConnectionData("127.0.0.1", port, "0.0.0.0");
+        bool started = manager.StartHost();
+        status = started
+            ? $"Sala abierta, puerto {port}. Comparte tu IP de VPN, no 127.0.0.1."
+            : "No se pudo abrir la sala.";
+        if (started) spawnRoutine = StartCoroutine(SpawnPickups());
+        return started;
+    }
+
+    public bool JoinRoom(string address, ushort port, string nickname)
+    {
+        if (manager.IsListening) return false;
+        if (!IPAddress.TryParse(address, out var ip) || ip.AddressFamily != AddressFamily.InterNetwork)
+        {
+            status = "Ingresa la IP de VPN del anfitrión.";
+            return false;
+        }
+        manager.NetworkConfig.ConnectionData = Encoding.UTF8.GetBytes(nickname ?? "");
+        manager.GetComponent<UnityTransport>().SetConnectionData(address, port);
+        bool started = manager.StartClient();
+        status = started ? $"Conectando a {address}:{port}..." : "No se pudo iniciar la conexión.";
+        return started;
+    }
+
+    public void LeaveRoom()
+    {
+        if (spawnRoutine != null) StopCoroutine(spawnRoutine);
+        spawnRoutine = null;
+        manager.Shutdown();
+        slots.Clear();
+        names.Clear();
+        if (HUDManager.Instance != null) HUDManager.Instance.ClearAll();
+        status = "Sin conexión.";
+    }
 
     void OnGUI()
     {
-        GUILayout.BeginArea(new Rect(10, 10, 250, 155), GUI.skin.box);
-        GUILayout.Label(status);
         if (!manager.IsListening)
         {
+            DrawBackdrop();
+            GUILayout.BeginArea(new Rect((Screen.width - 420f) / 2f, (Screen.height - 310f) / 2f, 420f, 310f), GUI.skin.box);
+            GUILayout.Label("NETWORK SHOOTER", centeredStyle);
+            GUILayout.Label(status);
+            GUILayout.Label("Apodo (máximo 16 caracteres)");
+            nicknameText = GUILayout.TextField(nicknameText, 16);
+            GUILayout.Label("IP de VPN del anfitrión (solo para unirse)");
+            hostAddress = GUILayout.TextField(hostAddress);
             GUILayout.BeginHorizontal();
-            GUILayout.Label("IP VPN", GUILayout.Width(55));
-            address = GUILayout.TextField(address);
-            GUILayout.EndHorizontal();
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("Puerto", GUILayout.Width(55));
+            GUILayout.Label("Puerto", GUILayout.Width(50));
             portText = GUILayout.TextField(portText);
             GUILayout.EndHorizontal();
-            if (ushort.TryParse(portText, out var port) && port > 0)
+            if (ushort.TryParse(portText, out ushort port) && port > 0)
             {
-                if (GUILayout.Button("Crear sala"))
-                {
-                    manager.GetComponent<UnityTransport>().SetConnectionData("127.0.0.1", port, "0.0.0.0");
-                    status = manager.StartHost() ? $"Sala abierta: {address}:{port}" : "No se pudo crear la sala";
-                    if (manager.IsServer) spawnRoutine = StartCoroutine(SpawnPickups());
-                }
-                if (GUILayout.Button("Unirse"))
-                {
-                    manager.GetComponent<UnityTransport>().SetConnectionData(address.Trim(), port);
-                    status = manager.StartClient() ? "Conectando..." : "No se pudo conectar";
-                }
+                if (GUILayout.Button("Crear sala como anfitrión")) CreateRoom(port, nicknameText);
+                if (GUILayout.Button("Unirse a la sala")) JoinRoom(hostAddress.Trim(), port, nicknameText);
             }
+            else GUILayout.Label("Puerto inválido.");
+            GUILayout.EndArea();
         }
-        else if (GUILayout.Button("Salir de la sala"))
+        else if (phase.Value == MatchPhase.Lobby || !IsSpawned)
         {
-            if (spawnRoutine != null) StopCoroutine(spawnRoutine);
-            manager.Shutdown();
-            status = "Sin conexión";
+            DrawBackdrop();
+            GUILayout.BeginArea(new Rect((Screen.width - 420f) / 2f, (Screen.height - 370f) / 2f, 420f, 370f), GUI.skin.box);
+            GUILayout.Label("SALA DE ESPERA", centeredStyle);
+            GUILayout.Label(status);
+            GUILayout.Space(10);
+            GUILayout.Label("Jugadores conectados:");
+            var players = new List<NetworkPlayer>(FindObjectsByType<NetworkPlayer>());
+            players.Sort((a, b) => a.OwnerClientId.CompareTo(b.OwnerClientId));
+            foreach (var player in players)
+                GUILayout.Label($"• {player.DisplayName}" + (player.OwnerClientId == NetworkManager.ServerClientId ? " (anfitrión)" : ""));
+            GUILayout.Space(10);
+            if (manager.IsHost)
+            {
+                if (players.Count < 2) GUILayout.Label("Se necesitan al menos 2 jugadores para iniciar.");
+                else if (GUILayout.Button("Iniciar partida")) StartMatch();
+            }
+            else GUILayout.Label("Esperando a que el anfitrión inicie...");
+            if (GUILayout.Button("Salir de la sala")) LeaveRoom();
+            GUILayout.EndArea();
         }
-        GUILayout.EndArea();
+        else if (phase.Value == MatchPhase.Countdown)
+        {
+            DrawBackdrop();
+            int seconds = Mathf.Clamp(Mathf.CeilToInt((float)(countdownEnd.Value - manager.ServerTime.Time)), 1, 3);
+            GUI.Label(new Rect(0, Screen.height / 2f - 70, Screen.width, 140), seconds.ToString(), countdownStyle);
+        }
+        else if (phase.Value == MatchPhase.Playing)
+        {
+            GUILayout.BeginArea(new Rect(10, 10, 180, 35));
+            if (GUILayout.Button("Salir de la sala")) LeaveRoom();
+            GUILayout.EndArea();
+        }
+        else if (phase.Value == MatchPhase.Finished)
+        {
+            DrawBackdrop();
+            GUILayout.BeginArea(new Rect((Screen.width - 420f) / 2f, (Screen.height - 220f) / 2f, 420f, 220f), GUI.skin.box);
+            string result = winnerName.Value.ToString();
+            GUILayout.Label(result == "Empate" ? "EMPATE" : $"Victoria de {result}", centeredStyle);
+            if (manager.IsHost && GUILayout.Button("Volver a sala de espera")) ReturnToLobby();
+            if (GUILayout.Button("Salir de la sala")) LeaveRoom();
+            GUILayout.EndArea();
+        }
+    }
+
+    static void DrawBackdrop()
+    {
+        Color previous = GUI.color;
+        GUI.color = new Color(0f, 0f, 0f, 0.82f);
+        GUI.DrawTexture(new Rect(0, 0, Screen.width, Screen.height), Texture2D.whiteTexture);
+        GUI.color = previous;
     }
 
     IEnumerator SpawnPickups()
@@ -99,218 +321,12 @@ public sealed class NetworkGame : MonoBehaviour
         while (manager.IsServer)
         {
             yield return new WaitForSeconds(pickupInterval);
-            if (pickupPrefabs.Length == 0 || pickupSpawns.Length == 0) continue;
+            if (!IsPlaying || pickupPrefabs.Length == 0 || pickupSpawns.Length == 0) continue;
             var prefab = pickupPrefabs[UnityEngine.Random.Range(0, pickupPrefabs.Length)];
             var point = pickupSpawns[UnityEngine.Random.Range(0, pickupSpawns.Length)];
             if (prefab == null || point == null) continue;
             var pickup = Instantiate(prefab, point.position, Quaternion.identity);
             pickup.Spawn();
         }
-    }
-}
-
-public sealed class NetworkPlayer : NetworkBehaviour
-{
-    readonly NetworkVariable<float> health = new(100f);
-    readonly NetworkVariable<bool> facingLeft = new(false);
-    PlayerControl settings;
-    Rigidbody2D body;
-    Animator animator;
-    SpriteRenderer sprite;
-    GroundCheck ground;
-    float horizontal;
-    bool jumpRequested;
-    bool fireRequested;
-    int jumpsLeft;
-    float nextFire;
-    float rangeUntil, damageUntil, tripleUntil;
-
-    void Awake()
-    {
-        settings = GetComponent<PlayerControl>();
-        settings.enabled = false;
-        body = GetComponent<Rigidbody2D>();
-        animator = GetComponent<Animator>();
-        sprite = GetComponent<SpriteRenderer>();
-        ground = settings.groundCheck;
-    }
-
-    public override void OnNetworkSpawn()
-    {
-        if (IsServer)
-        {
-            var game = FindAnyObjectByType<NetworkGame>();
-            if (game != null && game.playerSpawns.Length > 0)
-                transform.position = game.playerSpawns[(int)(OwnerClientId % (ulong)game.playerSpawns.Length)].position + Vector3.right * (int)(OwnerClientId / (ulong)game.playerSpawns.Length) * 1.5f;
-        }
-        body.simulated = IsServer;
-        jumpsLeft = settings.maxJumps;
-        health.OnValueChanged += HealthChanged;
-        facingLeft.OnValueChanged += FacingChanged;
-        HealthChanged(health.Value, health.Value);
-        FacingChanged(facingLeft.Value, facingLeft.Value);
-    }
-
-    public override void OnNetworkDespawn()
-    {
-        health.OnValueChanged -= HealthChanged;
-        facingLeft.OnValueChanged -= FacingChanged;
-    }
-
-    void HealthChanged(float previous, float current)
-    {
-        var h = GetComponent<Health>();
-        if (h != null) h.SetNetworkHealth(current);
-    }
-
-    void FacingChanged(bool previous, bool current) => sprite.flipX = current;
-
-    void Update()
-    {
-        if (!IsSpawned) return;
-        if (IsOwner && Keyboard.current != null)
-        {
-            float x = (Keyboard.current.dKey.isPressed ? 1 : 0) - (Keyboard.current.aKey.isPressed ? 1 : 0);
-            SubmitInputRpc(x, Keyboard.current.wKey.wasPressedThisFrame, Keyboard.current.spaceKey.wasPressedThisFrame);
-        }
-        animator.SetFloat("movimiento", Mathf.Abs(body.linearVelocity.x));
-        animator.SetFloat("velocidadY", body.linearVelocity.y);
-        if (ground != null) animator.SetBool("onGround", ground.IsGrounded);
-    }
-
-    [Rpc(SendTo.Server)]
-    void SubmitInputRpc(float x, bool jump, bool fire)
-    {
-        horizontal = Mathf.Clamp(x, -1, 1);
-        jumpRequested |= jump;
-        fireRequested |= fire;
-    }
-
-    void FixedUpdate()
-    {
-        if (!IsSpawned || !IsServer || health.Value <= 0) return;
-        if (ground != null && ground.IsGrounded && body.linearVelocity.y <= 0.1f)
-            jumpsLeft = settings.maxJumps;
-        if (jumpRequested && jumpsLeft > 0)
-        {
-            body.linearVelocity = new Vector2(body.linearVelocity.x, settings.jumpForce);
-            jumpsLeft--;
-        }
-        jumpRequested = false;
-        body.linearVelocity = new Vector2(horizontal * settings.speed, body.linearVelocity.y);
-        if (horizontal != 0) facingLeft.Value = horizontal < 0;
-        if (fireRequested && Time.time >= nextFire) Fire();
-        fireRequested = false;
-    }
-
-    void Fire()
-    {
-        nextFire = Time.time + settings.fireRate;
-        animator.SetTrigger("disparo");
-        float direction = facingLeft.Value ? -1 : 1;
-        Vector3 offset = settings.firePoint.localPosition;
-        offset.x = Mathf.Abs(offset.x) * direction;
-        SpawnBullet(direction, 0, offset);
-        if (Time.time < tripleUntil)
-        {
-            SpawnBullet(direction, settings.tripleAngle, offset);
-            SpawnBullet(direction, -settings.tripleAngle, offset);
-        }
-    }
-
-    void SpawnBullet(float direction, float angle, Vector3 offset)
-    {
-        var prefab = FindAnyObjectByType<NetworkGame>().bulletPrefab;
-        var objectInstance = Instantiate(prefab, transform.position + offset, Quaternion.identity);
-        objectInstance.Spawn();
-        objectInstance.GetComponent<NetworkBullet>().Launch(NetworkObjectId, direction, angle,
-            Time.time < rangeUntil ? 2f : 1f, Time.time < damageUntil ? 2f : 1f);
-    }
-
-    public void Damage(float amount)
-    {
-        if (IsServer && health.Value > 0) health.Value = Mathf.Max(0, health.Value - amount);
-    }
-
-    public void GivePowerUp(PowerUp item)
-    {
-        if (!IsServer) return;
-        float until = Time.time + item.duration;
-        switch (item.type)
-        {
-            case PowerUpType.Largo: rangeUntil = until; break;
-            case PowerUpType.Incrementar: damageUntil = until; break;
-            case PowerUpType.Triple: tripleUntil = until; break;
-        }
-    }
-}
-
-public sealed class NetworkBullet : NetworkBehaviour
-{
-    Rigidbody2D body;
-    Collider2D hitbox;
-    Bullet settings;
-    ulong shooter;
-    float damage;
-    bool finished;
-
-    void Awake()
-    {
-        settings = GetComponent<Bullet>();
-        settings.enabled = false;
-        body = GetComponent<Rigidbody2D>();
-        hitbox = GetComponent<Collider2D>();
-    }
-
-    public override void OnNetworkSpawn() => body.simulated = IsServer;
-
-    public void Launch(ulong ownerId, float direction, float angle, float range, float boost)
-    {
-        if (!IsServer) return;
-        shooter = ownerId;
-        damage = settings.damage * boost;
-        float radians = angle * Mathf.Deg2Rad;
-        body.linearVelocity = new Vector2(direction * Mathf.Cos(radians), Mathf.Sin(radians)) * settings.speed;
-        transform.rotation = Quaternion.Euler(0, 0, direction * angle);
-        StartCoroutine(Expire(settings.lifeTime * range));
-    }
-
-    IEnumerator Expire(float seconds)
-    {
-        yield return new WaitForSeconds(seconds);
-        if (IsSpawned) NetworkObject.Despawn();
-    }
-
-    void OnTriggerEnter2D(Collider2D other)
-    {
-        if (!IsServer || finished || !IsSpawned) return;
-        var player = other.GetComponentInParent<NetworkPlayer>();
-        if (player != null && player.NetworkObjectId == shooter) return;
-        if (other.GetComponent<NetworkBullet>() != null || other.GetComponent<NetworkPickup>() != null) return;
-        finished = true;
-        if (player != null) player.Damage(damage);
-        NetworkObject.Despawn();
-    }
-}
-
-public sealed class NetworkPickup : NetworkBehaviour
-{
-    PowerUp item;
-    bool collected;
-
-    void Awake()
-    {
-        item = GetComponent<PowerUp>();
-        item.enabled = false;
-    }
-
-    void OnTriggerEnter2D(Collider2D other)
-    {
-        if (!IsServer || collected) return;
-        var player = other.GetComponentInParent<NetworkPlayer>();
-        if (player == null) return;
-        collected = true;
-        player.GivePowerUp(item);
-        NetworkObject.Despawn();
     }
 }

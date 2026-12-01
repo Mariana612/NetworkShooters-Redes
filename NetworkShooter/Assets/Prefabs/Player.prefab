@@ -96,7 +96,7 @@ GameObject:
   - component: {fileID: 4189445315475818902}
   - component: {fileID: 4031254264281640955}
   - component: {fileID: 9163426477250900270}
-  - component: {fileID: 9050255275947374982}
+  - component: {fileID: 5590652884357377513}
   m_Layer: 7
   m_Name: Player
   m_TagString: Untagged
@@ -383,7 +383,7 @@ MonoBehaviour:
   SwitchTransformSpaceWhenParented: 0
   Interpolate: 1
   SlerpPosition: 0
---- !u!114 &9050255275947374982
+--- !u!114 &5590652884357377513
 MonoBehaviour:
   m_ObjectHideFlags: 0
   m_CorrespondingSourceObject: {fileID: 0}
@@ -392,7 +392,7 @@ MonoBehaviour:
   m_GameObject: {fileID: 5832127679444765280}
   m_Enabled: 1
   m_EditorHideFlags: 0
-  m_Script: {fileID: 0}
+  m_Script: {fileID: 11500000, guid: eedb28ef5dc80e14c824086cab78528a, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::NetworkPlayer
   ShowTopMostFoldoutHeaderGroup: 1
